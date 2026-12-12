@@ -3,10 +3,15 @@ import android.content.Context
 import android.media.*
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.*
+import java.io.File
+import java.nio.ByteBuffer
 import java.security.KeyPair
 
 class CallEngine(private val ctx: Context, private val ui: Ui) {
-    interface Ui { fun status(s: String); fun peers(l: List<String>); fun code(s: String) }
+    interface Ui {
+        fun status(s: String); fun peers(l: List<String>); fun code(s: String)
+        fun askUpdate(yes: () -> Unit); fun install(f: File)
+    }
     private val SERVICE = "com.example.pcall"
     private val client = Nearby.getConnectionsClient(ctx)
     private val found = LinkedHashMap<String, String>()
@@ -14,19 +19,32 @@ class CallEngine(private val ctx: Context, private val ui: Ui) {
     private var myName = ""; private var peer: String? = null; private var requester = false
     private var tx: Crypto.Chain? = null; private var rx: Crypto.Chain? = null
     private var seq = 0L
+    private var incoming: Payload? = null
     @Volatile private var running = false
     private var rec: AudioRecord? = null; private var track: AudioTrack? = null
     private val RATE = 16000; private val FRAME = 640
+    @Suppress("DEPRECATION")
+    val version: Int = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionCode
 
     fun start(name: String) {
-        myName = name; kp = Crypto.newKeyPair()
+        client.stopAdvertising(); client.stopDiscovery(); found.clear(); ui.peers(emptyList())
+        myName = name; kp = Crypto.newKeyPair(); requester = false; seq = 0
         val s = Strategy.P2P_POINT_TO_POINT
         client.startAdvertising(name, SERVICE, connCb, AdvertisingOptions.Builder().setStrategy(s).build())
+            .addOnFailureListener { ui.status("خطأ بالإعلان: ${it.message}") }
         client.startDiscovery(SERVICE, discCb, DiscoveryOptions.Builder().setStrategy(s).build())
-        ui.status("ادور على هواتف قريبة...")
+            .addOnSuccessListener { ui.status("ادور على هواتف قريبة...") }
+            .addOnFailureListener { ui.status("خطأ بالبحث: ${it.message}") }
     }
-    fun call(i: Int) { requester = true; client.requestConnection(myName, found.keys.elementAt(i), connCb) }
-    fun hangUp() { running = false; rec?.stop(); rec?.release(); track?.stop(); track?.release(); client.stopAllEndpoints(); ui.status("انتهت المكالمة") }
+    fun call(i: Int) {
+        requester = true
+        client.requestConnection(myName, found.keys.elementAt(i), connCb)
+            .addOnFailureListener { ui.status("خطأ بالاتصال: ${it.message}") }
+    }
+    fun hangUp() {
+        running = false; rec?.stop(); rec?.release(); track?.stop(); track?.release()
+        client.stopAllEndpoints(); ui.status("انتهت المكالمة")
+    }
 
     private val discCb = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, i: DiscoveredEndpointInfo) { found[id] = i.endpointName; ui.peers(found.values.toList()) }
@@ -37,17 +55,42 @@ class CallEngine(private val ctx: Context, private val ui: Ui) {
         override fun onConnectionResult(id: String, r: ConnectionResolution) {
             if (r.status.isSuccess) {
                 client.stopAdvertising(); client.stopDiscovery()
-                client.sendPayload(id, Payload.fromBytes(byteArrayOf(1) + kp.public.encoded)); ui.status("اتصلنا، اسوي التشفير...")
+                client.sendPayload(id, Payload.fromBytes(byteArrayOf(1) + kp.public.encoded))
+                client.sendPayload(id, Payload.fromBytes(byteArrayOf(3) + ByteBuffer.allocate(4).putInt(version).array()))
+                ui.status("اتصلنا، اسوي التشفير...")
             } else ui.status("فشل الاتصال")
         }
         override fun onDisconnected(id: String) { if (running) hangUp() }
     }
     private val payCb = object : PayloadCallback() {
         override fun onPayloadReceived(id: String, p: Payload) {
+            if (p.type == Payload.Type.FILE) { incoming = p; ui.status("استلم التحديث..."); return }
             val b = p.asBytes() ?: return
-            if (b[0].toInt() == 1) onKey(b.copyOfRange(1, b.size)) else if (b[0].toInt() == 2) onAudio(b)
+            when (b[0].toInt()) {
+                1 -> onKey(b.copyOfRange(1, b.size))
+                2 -> onAudio(b)
+                3 -> if (version > ByteBuffer.wrap(b, 1, 4).int) client.sendPayload(id, Payload.fromBytes(byteArrayOf(4)))
+                4 -> ui.askUpdate { client.sendPayload(id, Payload.fromBytes(byteArrayOf(5))) }
+                5 -> try {
+                    client.sendPayload(id, Payload.fromFile(File(ctx.applicationInfo.sourceDir))); ui.status("ارسل التحديث...")
+                } catch (e: Exception) { ui.status("فشل ارسال التحديث") }
+            }
         }
-        override fun onPayloadTransferUpdate(id: String, u: PayloadTransferUpdate) {}
+        override fun onPayloadTransferUpdate(id: String, u: PayloadTransferUpdate) {
+            val p = incoming ?: return
+            if (u.payloadId == p.id && u.status == PayloadTransferUpdate.Status.SUCCESS) {
+                incoming = null
+                Thread {
+                    try {
+                        val pf = p.asFile()!!; val uri = pf.asUri()
+                        val ins = if (uri != null) ctx.contentResolver.openInputStream(uri) else pf.asJavaFile()?.inputStream()
+                        val f = File(ctx.cacheDir, "update.apk")
+                        ins!!.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
+                        ui.install(f)
+                    } catch (e: Exception) { ui.status("فشل التحديث: ${e.message}") }
+                }.start()
+            }
+        }
     }
     private fun onKey(pub: ByteArray) {
         val secret = Crypto.shared(kp.private, pub)
