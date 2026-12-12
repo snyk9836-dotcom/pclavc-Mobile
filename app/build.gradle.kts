@@ -1,7 +1,7 @@
 
 plugins {
-    id("com.android.application") version "8.7.3"
-    id("org.jetbrains.kotlin.android") version "2.0.21"
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
 }
 
 android {
@@ -12,14 +12,13 @@ android {
         applicationId = "com.example.pcall"
         minSdk = 26
         targetSdk = 34
-
         versionCode = (project.findProperty("vc") as String?)?.toInt() ?: 1
         versionName = "1.0"
     }
 
     buildTypes {
-        getByName("debug") {
-            // Uses Android's default debug signing automatically
+        debug {
+            // Default Android debug signing
         }
     }
 
