@@ -9,8 +9,9 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - name: Accept Android licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+      - run: base64 -d keystore.b64 > app/release.jks
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
-      - run: gradle assembleDebug
+      - run: gradle assembleDebug -Pvc=${{ github.run_number }}
       - uses: actions/upload-artifact@v4
         with: { name: pcall-apk, path: app/build/outputs/apk/debug/app-debug.apk }
